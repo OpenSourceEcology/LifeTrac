@@ -21,7 +21,7 @@ New findings are numbered X1–X10 (interferences), S1–S6 (analysis, CI and to
 
 ## 0. How this review was done
 
-- **Compiled all 59 files** with OpenSCAD 2021.01, the version CI installs, using `openscad -o file.echo`. In 2021.01 the `WARNING` lines go into the echo file, not stderr, so they were counted there.
+- **Compiled all 59 files** with OpenSCAD 2021.01, the version CI installs, using `openscad -o file.echo`. In 2021.01 OpenSCAD's `WARNING:` lines go into the echo file, not stderr, so they were counted there. Only lines that start with `WARNING:` count: the model's own warnings are `ECHO` lines.
 - **Per-part interference check.** The repo's collision check ([issue #119](https://github.com/OpenSourceEcology/LifeTrac/issues/119)) renders whole groups (frame, arms, bucket, hydraulics, wheels, platform) and measures the overlap between pairs of groups. It can't see an interference inside a group, and its budgets absorb any overlap the model already had when they were set. So I exported the evaluated CSG tree (`openscad -o model.csg`, about 0.3 s), split it into its leaf parts (293 in the main assembly), rendered each distinct part once in its own frame, placed it with its accumulated transform, and measured the exact intersection volume of every pair of parts whose bounding boxes overlap (manifold3d). Poses, set with `-D ARM_LIFT_ANGLE=… -D BUCKET_TILT_ANGLE=… -D platform_fold_angle=…`:
   - 17 arm and bucket poses: arm −27.7°, 0°, 25° and 49.4°, each with the bucket at −94.4°, −45°, 0° and +40° relative to the arm, plus the +50° curl stop with the arms down
   - 7 more poses around the arms-down, full-dump corner (arm −27.7° with the bucket at −65°, −75° and −85°; arm −20° at −80° and −94.4°; arm −14.8° and −10° at −94.4°)
@@ -38,7 +38,7 @@ The interference scripts are scratch tools and aren't part of this pull request.
 
 | File group | Result |
 |---|---|
-| `lifetrac_v25.scad` | 0 OpenSCAD warnings. 563 echo lines: 180 `BOM_PART` markers that the drawings need, the structural-analysis table, and the model's own `WARNING: Wheels will NOT touch ground` and `SAFE? NO` (B3, B1b) |
+| `lifetrac_v25.scad` | 0 OpenSCAD warnings. 563 echo lines: 180 `BOM_PART` markers that the drawings need, four `COLLISION_*` lines for the collision check, the structural-analysis table, and the model's own `WARNING: Wheels will NOT touch ground` and `SAFE? NO` (B3, B1b) |
 | `lifetrac_v25_UTU.scad` | 0 warnings, 340 echo lines |
 | `lifetrac_v25_params.scad`, `modules/*` (6 files), `parts/**` (38 files), `cnclayout.scad`, `cnclayout_simple_outlines_backup.scad`, `export_for_cnc.scad` | 0 warnings |
 | Jigs (5 files) | **0 warnings.** `pivot_welding_jig.scad`, which September left alone on purpose, now includes `../lifetrac_v25_params.scad` |
@@ -283,7 +283,7 @@ September's C1–C6 still apply; C1 (one source of truth) would prevent most of 
 - **C7. Remove the duplicate cylinder pins.** `oriented_cylinder()` draws its own pins and nuts, sized from the rod (`clevis_pin_dia = rod * 0.6`, `rod_pin_dia = clevis_pin_dia * 0.8`, [main:719-772](../../DESIGN-STRUCTURAL/openscad/lifetrac_v25.scad#L719-L772)), on top of the pins that the lugs and mounts draw. Add a `draw_pins = false` option and let the mount own the pin. That removes the 46.4 / 29.9 / 27.3 cm³ duplicates that inflate the collision budgets, and the `NUT 22.86` / `NUT 18.288` markers that the drawings have to ignore (`ignore_markers` in [parts_manifest.yaml](../../DESIGN-STRUCTURAL/drawings/parts_manifest.yaml)).
 - **C8. Make `hex_nut()` centred, or document that it isn't.** X8's nut error comes from callers assuming it is centred. Merge it with `fasteners.scad`'s version at the same time (B12).
 - **C9. Cut the UWU bearing holes through.** In `uwu_bearing_holes_3d()`, extrude `panel_thickness + 4` from −2 instead of `center=true` on a face-origin panel. This clears drawings P1–P3 and 27 cm³ of the frame/wheels budget.
-- **C10. Separate debug output from data.** The main file prints 563 echo lines, of which 180 are `BOM_PART` markers that the drawings depend on. Put the other 383 behind a `VERBOSE` flag, so a change in the markers stands out in a diff. The other hygiene counts September gave are about the same today: 567 `echo(` call sites, 140 `color(` calls and 134 `is_undef(` uses across the 59 files.
+- **C10. Separate debug output from data.** The main file prints 563 echo lines, and tools read 241 of them: the 180 `BOM_PART` markers that the drawings depend on, the four `COLLISION_ENVELOPE` / `COLLISION_POSE` / `COLLISION_CYL` lines that [`collision_check.py`](../../tools/collision-check/collision_check.py#L64) parses, and the 57-line structural-analysis block (`STRUCTURAL ANALYSIS DETAIL` to `OVERALL:`) that [`openscad-structural-analysis.yml`](../../../.github/workflows/openscad-structural-analysis.yml#L83-L95) extracts (the job fails without its `STRUCTURAL ANALYSIS SUMMARY` line). Those must stay on. The other 322 are debug prints and the model's self-checks: keep the self-checks visible, or make them asserts (S3), and put the debug prints behind a `VERBOSE` flag, so a change in the data lines stands out in a diff. The other hygiene counts September gave are about the same today: 567 `echo(` call sites, 140 `color(` calls and 134 `is_undef(` uses across the 59 files.
 - **C11. Delete or fix the test files.** `test_cylinder_sizing.scad` (49 warnings) and `test_params_v3.scad` (1 warning) test variables that no longer exist. The stray files from September's section 5.6 are all still present.
 - **C12. Assert the interfaces the interference check found.** Cheap `assert`s would have caught X4, X5 and X6 at compile time: side plates outside the tabs, pin length ≥ stack + retention, A6 segment ends ≤ the front angle's Y, and so on. They also document the design intent next to the code.
 
@@ -363,8 +363,9 @@ Overlaps from the per-part check, excluding the intended overlaps described in s
 All commands run from `LifeTrac-v25/DESIGN-STRUCTURAL/openscad` with OpenSCAD 2021.01.
 
 ```sh
-# Evaluate a file and collect its warnings (2021.01 writes them into the echo file)
-openscad -o out.echo lifetrac_v25.scad && grep -c WARNING out.echo
+# Evaluate a file and count OpenSCAD's warnings (2021.01 writes them into the echo file;
+# the model's own warnings are ECHO lines, so count only lines that start with WARNING:)
+openscad -o out.echo lifetrac_v25.scad && grep -c '^WARNING:' out.echo
 
 # Export the evaluated CSG tree of one pose; this is the input to the per-part split
 openscad -o pose.csg -D ARM_LIFT_ANGLE=0 -D BUCKET_TILT_ANGLE=0 lifetrac_v25.scad
