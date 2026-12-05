@@ -19,7 +19,7 @@ That is 646 source files and about 160,000 lines: 91,500 Python, 41,800 C/C++/Ar
 
 ### Status
 
-The pull request that adds this document changes no code, so every finding below is open. Each finding has a suggested fix. Findings marked **bench check** depend on hardware behaviour that the code alone can't settle. None of those checks needs a radio transmission (Appendix D).
+The pull request that adds this document changes no code, so every finding below is open. Each finding has a suggested fix. Findings marked **bench check** depend on hardware behaviour that the code alone can't settle. None of those checks needs a radio transmission, as long as the M7 runs a build that can't transmit (Appendix D).
 
 ---
 
@@ -154,6 +154,8 @@ There is a minimum-length check but no maximum:
 
 Reproduced with the repo's own SIL harness under ASan: one 250-byte packet gives `stack-buffer-overflow … WRITE of size 222` (Appendix B). [handheld_mkr.ino:252-257](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L252-L257) has identical code.
 
+This applies on both transports. On a Method G tractor, the stock L072 drops packets that lack its 8-byte hop header ([sx1276_rx.c:215-235](../../DESIGN-CONTROLLER/firmware/murata_l072/radio/sx1276_rx.c#L215-L235)). But that header is only parsed (a schema byte and a length), not authenticated ([lora_pkt_hdr.c:20-40](../../DESIGN-CONTROLLER/firmware/murata_l072/radio/lora_pkt_hdr.c#L20-L40)), so a crafted packet still delivers up to 247 bytes.
+
 **Fix:**
 1. Add the check in both sketches:
    ```cpp
@@ -169,6 +171,8 @@ Reproduced with the repo's own SIL harness under ASan: one 250-byte packet gives
 - **The sticks stay live.** The handheld keeps sending live stick values with the E-stop pressed ([handheld_mkr.ino:502-506](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L502-L506)).
 
 So if the one `CMD_ESTOP` packet is lost to a collision or a fade, the tractor keeps obeying the sticks of an operator who has hit the E-stop. B10 makes collisions more likely, because the handheld fills the channel.
+
+Which builds this affects: everything above applies to a tractor running the RadioLib (SPI) radio path. A Method G tractor can't hear the handheld at all today, because the stock L072 drops the handheld's packets, which lack the 8-byte hop header (TODO H7-4c, [TODO.md](../../DESIGN-CONTROLLER/TODO.md) lines 4637-4646). So these fixes are needed as well as H7-4c, not instead of it, and they don't by themselves make the handheld work with a Method G tractor.
 
 The base E-stop has the same single-shot shape: one HTTP call, one MQTT message, one radio frame ([lora_bridge.py:487-493](../../DESIGN-CONTROLLER/base_station/lora_bridge.py#L487-L493)). It also depends on B9.
 
@@ -233,7 +237,7 @@ The 1 Hz telemetry read (`requestFrom()`, [:1634](../../DESIGN-CONTROLLER/firmwa
 **Fix:**
 1. **Set a timeout just above the measured round trip.** A 7-register write is 23 bytes out and 8 back: about 2.7 ms on the wire at 115200 baud, plus the Opta's loop time. So 30-50 ms is a reasonable start: call `ModbusRTUClient.setTimeout(…)`.
 2. **Decide whether a single Opta watchdog trip should be recoverable** (B11).
-3. **Bench check:** measure the round trip on the bench bus.
+3. **Bench check:** measure the round trip on the bench bus, with an M7 build that can't transmit (Appendix D).
 
 ### B6. The M4 safety watchdog is never started — **High**, bench check
 
@@ -244,7 +248,7 @@ So on an H7 build, `tractor_h7_m4.ino` never runs and nothing drives PG_3 (`PIN_
 - the PSR never energises, so nothing moves, or
 - the second watchdog that [SAFETY_CASE.md](../../DESIGN-CONTROLLER/SAFETY_CASE.md) (item 2) relies on silently isn't there.
 
-**Bench check (no RF):** flash both cores, then watch the M4's heartbeat LED (`LEDB` blinks at 5 Hz when the M4 runs) and measure PG_3 with a meter.
+**Bench check (no RF):** don't use the production M7 sketch for this: it queues telemetry and source-active frames for the radio every second. Flash the M4 sketch with an M7 bench build that can't transmit but still stamps the shared watchdog fields and calls `bootM4()`. Then watch the M4's heartbeat LED (`LEDB` blinks at 5 Hz when the M4 runs) and measure PG_3 with a meter.
 
 **Fix:**
 1. Call `bootM4()` early in the M7's `setup()`.
@@ -275,8 +279,13 @@ The base station is fine: it uses `os.urandom()` ([lora_proto.py:295-302](../../
 `nonce_store.py`'s docstring says "the mirrored M7 firmware keeps an equivalent counter in flash" ([nonce_store.py:17-18](../../DESIGN-CONTROLLER/base_station/nonce_store.py#L17-L18)). No such counter exists.
 
 **Fix:**
-1. **Add a persisted boot counter to the nonce,** in place of (or as well as) the seconds since boot. Keep it in flash or EEPROM on each node and increment it once per boot. That alone guarantees unique nonces, even with weak random bytes. `lora_proto.py` already has a nonce layout with a boot counter (`encrypt_frame_gcm64_implicit`, [:367](../../DESIGN-CONTROLLER/base_station/lora_proto.py#L367)) that could be adopted.
-2. **Do H7-13** for the tractor's random bytes.
+1. **Build the nonce from counters that never repeat under one key.** A boot counter alone isn't enough: the header's sequence number is only 16 bits and wraps within one boot. If the boot counter replaced the seconds field, a weak random tail could then repeat the whole nonce. Use instead:
+   - an epoch: a boot counter, kept in flash or EEPROM on each node and incremented once per boot
+   - a packet counter that doesn't wrap within the epoch, for example 32 bits, with the header's 16-bit sequence number as its low half
+   - a new epoch, persisted, before the packet counter would roll over.
+
+   Uniqueness then no longer depends on the random bytes at all. `lora_proto.py` already has a nonce layout of this kind, with a boot counter and a 32-bit sequence (`encrypt_frame_gcm64_implicit`, [:367](../../DESIGN-CONTROLLER/base_station/lora_proto.py#L367), DECISIONS.md D13), which could be the model.
+2. **Do H7-13** for the tractor's random bytes, as defence in depth.
 3. **On the handheld,** take the random bytes from the SX1276 (RadioLib's `randomByte()` samples wideband RSSI).
 
 ### B8. Replay protection fails in two different ways — **High**
@@ -287,10 +296,9 @@ Each receiver keeps a 64-frame window per source, keyed on the 16-bit sequence n
 
 - `NonceStore.reserve()` returns `entry.seq + gap` on every call ([nonce_store.py:60-81](../../DESIGN-CONTROLLER/base_station/nonce_store.py#L60-L81)). Its docstring says the gap is meant to be added once, on restart ([:10-12](../../DESIGN-CONTROLLER/base_station/nonce_store.py#L10-L12)).
 - A direct probe returns 0, 64, 128, 192 and so on, so the base uses only 1,024 sequence numbers before they repeat.
-- With signed 16-bit wrap, a frame counts as "newer" whenever it is less than half a cycle ahead. So any captured base frame is accepted again after 512 more base frames: about 25 s at 20 Hz. That includes control frames and commands.
+- With signed 16-bit wrap, a frame counts as "newer" whenever it is less than half a cycle ahead. So any captured base frame is accepted again once more than 512 newer base frames have been sent: about 26 s at 20 Hz. That includes control frames and commands.
 - Each base frame is also exactly 64 ahead of the last, so it resets the receiver's bitmap every time.
-
-**Fix:** return `entry.seq + 1`, and add the gap once, when the store loads. The gap must be larger than the number of frames sent in one flush interval (1 s): 64 covers 20-40 Hz, and 256 adds margin.
+- The stride only makes this 64 times sooner. Even with a stride of 1, the signed 16-bit comparison accepts a captured frame again once the sender is 32,769 frames further on: about 27 minutes at 20 Hz.
 
 **(b) A handheld that restarts is locked out.**
 
@@ -299,12 +307,16 @@ Each receiver keeps a 64-frame window per source, keyed on the 16-bit sequence n
 - So every new frame is "too old" until the new count passes the old one. That takes as long as the handheld had been on, counted modulo 65,536 frames: up to about 14 minutes at the nominal 40 frames/s, or 24 minutes at the real rate of about 23 frames/s (B10).
 - If the old count was in the upper half of the range, the new frames count as newer at once, so there is no lockout.
 
-So whether the handheld works after a power cycle depends on how long it had been on.
+So whether the handheld works after a power cycle depends on how long it had been on. Like B2, this concerns the RadioLib tractor build today, and Method G once H7-4c is fixed.
 
-**Fix:** the boot counter from B7 solves both problems:
-- Key the window on boot counter and sequence number together.
-- Accept a higher boot counter as a fresh window.
-- Reject a lower one.
+**Fix:**
+1. **Now, for (a):** make `NonceStore.reserve()` return `entry.seq + 1`, and add the gap once, when the store loads. The gap must be larger than the number of frames sent in one flush interval (1 s): 64 covers 20-40 Hz, and 256 adds margin. This restores the window's full 16-bit range, but doesn't close the hole.
+2. **With B7's nonce change, for both:** compare absolute counters inside an authenticated epoch, instead of the signed 16-bit difference.
+   - Read the epoch and the 32-bit packet counter from the nonce, which GCM authenticates.
+   - Accept a higher epoch as a fresh window, and reject a lower one.
+   - Within an epoch, check the counter against an absolute high-water mark with the existing 64-frame bitmap.
+   - Have senders start a new epoch before the counter would roll over.
+   - Persist the last epoch seen from each source, so an old epoch can't be replayed right after the receiver reboots.
 
 ### B9. One exception in the bridge's MQTT handler silently stops every web command, including E-stop — **High**
 
@@ -322,7 +334,7 @@ The comment at [:188](../../DESIGN-CONTROLLER/base_station/lora_bridge.py#L188) 
 
 `_on_mqtt_message()` ([:467](../../DESIGN-CONTROLLER/base_station/lora_bridge.py#L467)) has no `try/except`. In paho-mqtt, an exception raised in `on_message` is re-raised out of the network loop unless `suppress_exceptions` is set. That holds in both the 1.6.1 copy the bench harness pushes to the boards and the 2.x that `requirements.txt` asks for (Appendix C). That ends the `loop_start()` thread while the bridge's radio loop carries on.
 
-From then on, nothing from the web UI reaches the radio: no control frames, no camera commands and **no E-stop**. Apart from that one traceback, nothing is logged. A serial write error inside `_tx()` has the same effect. `web_ui.py` already guards its own handler ([web_ui.py:1197-1198](../../DESIGN-CONTROLLER/base_station/web_ui.py#L1197-L1198)).
+From then on, nothing from the web UI reaches the radio: no control frames, no camera commands and **no E-stop**. Apart from that one traceback, nothing is logged. (A serial write error is different: `_tx()` only queues the frame, and the TX worker catches write errors, logs them and drops that frame ([lora_bridge.py:649-667](../../DESIGN-CONTROLLER/base_station/lora_bridge.py#L649-L667)).) `web_ui.py` already guards its own handler ([web_ui.py:1197-1198](../../DESIGN-CONTROLLER/base_station/web_ui.py#L1197-L1198)).
 
 **Fix:**
 1. Move `connect()`, `subscribe()` and `loop_start()` to the end of `__init__`, or into `run()`.
@@ -332,7 +344,7 @@ From then on, nothing from the web UI reaches the radio: no control frames, no c
 
 ### B10. The handheld needs 87 ms of airtime per 50 ms tick — **High**
 
-Each 20 Hz tick sends two frames, each with a blocking `radio.transmit()` ([handheld_mkr.ino:211](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L211), [:502-512](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L502-L512)):
+Each 20 Hz tick sends two frames, each with a blocking `radio.transmit()` ([handheld_mkr.ino:211](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L211), [:502-512](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L502-L512)). This is the handheld's own behaviour, whichever tractor build it talks to. If H7-4c (B2) is solved by teaching the handheld the L072's hop header, each packet grows by 8 bytes, and the budget gets tighter still.
 
 | Frame | Plaintext | On air (nonce + tag + KISS) | Airtime at SF7, BW 250 kHz, CR 4/5 |
 |---|---|---|---|
@@ -360,13 +372,13 @@ The E-stop latches in four places:
 - **The M7** latches on `CMD_ESTOP` and forwards `REG_ARM_ESTOP = 1` to the Opta ([tractor_h7.ino:947-950](../../DESIGN-CONTROLLER/firmware/tractor_h7/tractor_h7.ino#L947-L950)).
 - **The Opta** latches, energises the engine kill, and from then on refuses every write except the watchdog counter. It has no clear path ([tractor_opta.ino:210-218](../../DESIGN-CONTROLLER/firmware/tractor_opta/tractor_opta.ino#L210-L218), [:250-258](../../DESIGN-CONTROLLER/firmware/tractor_opta/tractor_opta.ino#L250-L258)).
 - **The M4** latches until reset, by design.
-- **The handheld** keeps its E-stop LED on until it sees `CMD_CLEAR_ESTOP` from the base ([handheld_mkr.ino:286-296](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L286-L296)).
+- **The handheld** latches only an E-stop it *receives*. Its own button lights the E-stop LED only while pressed ([handheld_mkr.ino:480-489](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L480-L489)). But a `CMD_ESTOP` received over the air, for example from the base, sets `g_estop_remote_latched`, and the LED then stays on until `CMD_CLEAR_ESTOP` arrives from the base ([:286-296](../../DESIGN-CONTROLLER/firmware/handheld_mkr/handheld_mkr.ino#L286-L296)).
 
 **Nothing sends `CMD_CLEAR_ESTOP`.** The base station has the opcode constant, but no API, MQTT topic or UI control that sends it. So after any E-stop:
 
 - the M7 stays latched until it reboots
 - the Opta stays latched until it's powered off
-- the handheld's LED stays on until the handheld reboots.
+- after an E-stop the handheld received over the air, its LED stays on until the handheld reboots. A press of its own button needs no reboot.
 
 **The clear handler is also weaker than the spec.** It doesn't implement the `confirmation_token` that [LORA_PROTOCOL.md](../../DESIGN-CONTROLLER/LORA_PROTOCOL.md) (line 237) specifies; it trusts `source_id == SRC_BASE`. But `source_id` isn't a separate credential: the handheld holds the same fleet key and could send "base" frames.
 
@@ -593,8 +605,9 @@ Dropping KISS framing on air is optional: the radio already delimits packets, so
    - B9: the bridge's start-up order and exception guard
    - the matching SIL and bridge tests (C8)
 2. **Fix the crypto layer in one change:**
-   - add a persisted boot counter to the nonce and the replay window (B7, B8b)
-   - fix the `NonceStore` stride (B8a)
+   - fix the `NonceStore` stride now (B8a)
+   - build the nonce from an epoch and a 32-bit packet counter (B7)
+   - compare absolute counters within an authenticated epoch in the replay window (B8)
    - then do H7-13.
 3. **Fix airtime** (B10, B12, P5, P6), then retune the ladder thresholds to the real rates.
 4. **Settle two design questions,** and update OPERATIONS_MANUAL.md to match:
@@ -602,7 +615,7 @@ Dropping KISS framing on air is optional: the radio already delimits packets, so
    - the strategy for a hung controller (B14)
 5. **Clean up:** the remaining Medium and Low findings, C1-C7, P1-P4, and the `ruff` job.
 
-None of these needs an RF transmission to develop or test. The bench checks in Appendix D need only a meter, a USB cable and `stty`.
+None of these needs an RF transmission to develop or test. The bench checks in Appendix D need a meter, a USB cable and `stty`, plus an M7 build that can't transmit, since the production M7 sketch sends telemetry every second.
 
 ---
 
@@ -657,9 +670,11 @@ No key is needed: the overflow happens inside `lp_decrypt()`, before any authent
 
 ## Appendix D: Bench checks (no RF)
 
+The production M7 sketch queues telemetry and source-active frames for the radio every second, so it must not run during these checks. Use an M7 bench build that can't transmit. There's no flag for that today; a `LIFETRAC_BENCH_NO_TX` build option that makes `tx_pump()` drop every frame would make these checks routine.
+
 | Finding | What to check | How |
 |---|---|---|
 | B4 | The A0602 output and input channel mapping, and the 0-10 V scaling | Measure the output terminals with a meter while a test sketch writes 0, 2.5, 5 and 10 V |
-| B5 | The Modbus round-trip time between the M7 and the Opta | Time `endTransmission()` over 1,000 writes, then set the timeout to about 3 times the worst case |
-| B6 | Whether the M4 runs | Watch `LEDB` for a 5 Hz blink, and measure PG_3, with and without a `bootM4()` call |
-| B17 | Which tty is the H747 link, and how it's configured | Run `stty -a -F /dev/ttymxcN` and a loopback test on the X8 |
+| B5 | The Modbus round-trip time between the M7 and the Opta | With an M7 build that can't transmit, time `endTransmission()` over 1,000 writes. Then set the timeout to about 3 times the worst case |
+| B6 | Whether the M4 runs | With an M7 build that can't transmit but stamps the shared watchdog fields, watch `LEDB` for a 5 Hz blink and measure PG_3, with and without a `bootM4()` call |
+| B17 | Which tty is the H747 link, and how it's configured | Run `stty -a -F /dev/ttymxcN` and a loopback test on the X8, with the L072 held in reset and the radio daemons stopped, so no test bytes can reach the radio |
